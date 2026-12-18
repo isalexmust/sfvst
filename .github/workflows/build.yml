@@ -1,0 +1,30 @@
+name: Build ShiftForge
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Upload plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShiftForge-${{ matrix.os }}
+          path: |
+            build/ShiftForge_artefacts/Release/VST3/
+            build/ShiftForge_artefacts/Release/AU/
+            build/ShiftForge_artefacts/Release/Standalone/
