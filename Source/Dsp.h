@@ -1,6 +1,8 @@
 // ShiftForge DSP core -- plain C++17, no JUCE dependency, so it can be unit-tested on its own.
 #pragma once
 #include <algorithm>
+#include <initializer_list>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -21,12 +23,14 @@ inline float hermite (float xm1, float x0, float x1, float x2, float t)
 }
 
 //==============================================================================
+// One-pole parameter smoother. State and coefficient are doubles: with a float state the update stalls a few samples short of
+// large targets (e.g. a delay time of 24000 samples) because the step falls below the float resolution.
 struct Smoother
 {
-    float v = 0.0f, coeff = 0.01f;
-    void setTime (double ms, double sr) { coeff = 1.0f - std::exp (-1.0f / (float) (ms * 0.001 * sr)); }
-    void snap (float x) { v = x; }
-    float next (float target) { v += coeff * (target - v); return v; }
+    double v = 0.0, coeff = 0.01;
+    void setTime (double ms, double sr) { coeff = 1.0 - std::exp (-1.0 / (ms * 0.001 * sr)); }
+    void snap (float x) { v = (double) x; }
+    float next (float target) { v += coeff * ((double) target - v); return (float) v; }
 };
 
 //==============================================================================
@@ -303,9 +307,109 @@ private:
 };
 
 //==============================================================================
+// "Character" profiles: zero-phase spectral colourations (target magnitude curves built from a few resonant
+// peaks, a tilt, band limits and an optional comb). They are applied inside the formant shifter's STFT, so they
+// add no latency and no phase distortion, and cost one multiply per FFT bin.
+constexpr int kNumCharCats = 8, kProfPerCat = 6, kNumProfiles = kNumCharCats * kProfPerCat;
+struct ProfPeak { float hz, db, q; };
+struct CharProfile
+{
+    const char* name;
+    ProfPeak pk[4];
+    float tilt = 0, lowCut = 0, highCut = 0, combHz = 0, combDb = 0;     // tilt: dB/oct around 1 kHz; cuts: Hz (0 = off)
+};
+inline const char* const kCharCatNames[kNumCharCats] = { "Creatures", "Robots", "Animals", "Devices", "Vehicles", "Sci-Fi", "Spaces", "Materials" };
+inline const CharProfile kProfiles[kNumProfiles] = {
+    // Creatures
+    { "Ogre",         { { 180, 9, 1.5f }, { 520, 7, 1.8f }, { 1100, 4, 2.0f }, { 2400, -4, 1.5f } }, -3.0f },
+    { "Troll",        { { 250, 8, 1.6f }, { 700, 6, 2.0f }, { 1500, 5, 2.2f } }, -2.0f },
+    { "Goblin",       { { 900, 7, 2.5f }, { 2200, 8, 3.0f }, { 3600, 4, 3.0f } }, 1.5f, 150 },
+    { "Demon",        { { 120, 8, 1.2f }, { 450, 6, 2.0f }, { 2800, 7, 3.0f }, { 5200, 4, 3.0f } }, -1.0f },
+    { "Dragon",       { { 70, 9, 1.0f }, { 300, 6, 1.5f }, { 1800, 6, 2.0f }, { 4200, -4, 2.0f } }, -2.0f },
+    { "Ghoul",        { { 400, 8, 4.0f }, { 1400, 9, 5.0f }, { 2600, 5, 5.0f } }, -1.0f, 0, 9000 },
+    // Robots
+    { "Vocoder",      { { 500, 8, 6 }, { 1500, 8, 6 }, { 2500, 8, 6 }, { 3500, 6, 6 } } },
+    { "Metal Tube",   { }, 0, 0, 8000, 220, 8 },
+    { "Android",      { { 800, 4, 2 }, { 2200, 6, 3 }, { 3800, 5, 3 } }, 2.0f },
+    { "Servo",        { { 1200, 9, 5 }, { 2400, 7, 5 }, { 4800, 6, 5 } } },
+    { "Mech Suit",    { { 150, 6, 1.5f }, { 600, 7, 2.5f }, { 2500, 6, 3 } }, 0, 0, 0, 400, 3 },
+    { "Tin Bot",      { { 1000, 8, 3 }, { 2000, 6, 4 } }, 0, 400, 6500 },
+    // Animals
+    { "Bird",         { { 3200, 9, 3 }, { 5200, 8, 3 }, { 7500, 5, 3 } }, 0, 700 },
+    { "Cat",          { { 800, 6, 3 }, { 2400, 8, 3 }, { 3800, 5, 3 } } },
+    { "Dog",          { { 500, 6, 2 }, { 1400, 7, 3 }, { 2600, 4, 3 } } },
+    { "Frog",         { { 200, 9, 2.5f }, { 1500, 8, 4 }, { 3000, -3, 2 } } },
+    { "Whale",        { { 90, 9, 1.5f }, { 300, 6, 2 }, { 900, 4, 2 } }, -4.0f, 0, 3000 },
+    { "Insect",       { { 5500, 9, 5 }, { 8500, 8, 5 }, { 2500, 3, 4 } }, 0, 1500 },
+    // Devices
+    { "Telephone",    { { 1000, 5, 2 } }, 0, 300, 3400 },
+    { "Radio",        { { 1800, 5, 1.5f } }, 0, 150, 5000 },
+    { "Walkie",       { { 1500, 8, 3 } }, 0, 500, 3000 },
+    { "Megaphone",    { { 1200, 9, 2 }, { 2500, 7, 2 } }, 0, 400, 5500 },
+    { "Old TV",       { { 2400, 4, 2 }, { 15750, 12, 15 } }, 0, 80 },
+    { "Tiny Speaker", { { 1800, 7, 2 }, { 3500, 5, 3 } }, 0, 700, 8000 },
+    // Vehicles
+    { "Engine",       { { 60, 9, 2 }, { 120, 8, 2 }, { 240, 6, 2 }, { 480, 4, 2 } } },
+    { "Diesel",       { { 45, 9, 2 }, { 90, 8, 2 }, { 180, 7, 2 }, { 700, 4, 1.5f } }, -2.0f },
+    { "Motorbike",    { { 110, 7, 3 }, { 220, 8, 3 }, { 440, 7, 3 }, { 880, 5, 3 } } },
+    { "Jet",          { { 800, 5, 0.8f }, { 2500, 8, 1 }, { 6000, 6, 1 } }, 1.0f },
+    { "Helicopter",   { { 35, 9, 2 }, { 70, 8, 2 }, { 140, 5, 2 } }, -3.0f },
+    { "Train",        { { 90, 7, 2 }, { 380, 6, 3 }, { 1500, 5, 3 }, { 3200, 4, 3 } } },
+    // Sci-Fi
+    { "Plasma",       { { 1800, 8, 4 }, { 5400, 9, 4 } }, 0, 0, 0, 1800, 3 },
+    { "Force Field",  { { 300, 6, 3 }, { 900, 8, 4 }, { 2700, 7, 4 } }, 0, 0, 0, 900, 4 },
+    { "Alien",        { { 600, 9, 3 }, { 1900, 9, 3 }, { 3300, 7, 3 } }, 1.0f },
+    { "Hologram",     { { 2200, 6, 2 }, { 6500, 7, 3 } }, 0, 500, 12000, 1100, 5 },
+    { "Warp Core",    { { 80, 9, 1.5f }, { 160, 8, 2 }, { 960, 7, 4 } }, -1.0f },
+    { "Laser",        { { 3800, 9, 5 }, { 7600, 8, 5 }, { 1900, 5, 5 } } },
+    // Spaces
+    { "Small Tube",   { }, 0, 0, 0, 850, 8 },
+    { "Long Pipe",    { }, 0, 0, 0, 220, 9 },
+    { "Bottle",       { { 320, 12, 8 }, { 640, 5, 6 } } },
+    { "Barrel",       { { 110, 8, 3 }, { 330, 7, 3 }, { 990, 4, 3 } } },
+    { "Tunnel",       { }, 0, 0, 6000, 140, 7 },
+    { "Cave",         { { 90, 6, 1.5f }, { 250, 5, 2 }, { 800, 4, 2 } }, 0, 0, 5000, 60, 3 },
+    // Materials
+    { "Metal Plate",  { { 1700, 10, 8 }, { 2950, 9, 8 }, { 4400, 8, 8 }, { 6800, 7, 8 } } },
+    { "Glass",        { { 2800, 9, 10 }, { 4100, 10, 10 }, { 6300, 9, 10 }, { 9800, 6, 10 } } },
+    { "Wood",         { { 350, 8, 4 }, { 900, 6, 4 }, { 1900, 3, 3 } }, 0, 0, 7000 },
+    { "Stone",        { { 160, 7, 2 }, { 500, 5, 2 } }, -4.0f, 0, 4500 },
+    { "Plastic",      { { 1200, 6, 2 }, { 2800, 5, 2 }, { 5200, 4, 2 } } },
+    { "Ice",          { { 4000, 8, 6 }, { 6200, 9, 6 }, { 9000, 7, 6 } }, 0, 1500 },
+};
+
+// Magnitude response of a profile in dB for FFT bins 0..N/2 (loudness-normalised so a profile re-colours rather than boosts).
+inline void profileResponseDb (const CharProfile& pr, int N, double sampleRate, float* db)
+{
+    const int half = N / 2;
+    for (int k = 1; k <= half; ++k)
+    {
+        const double f = (double) k * sampleRate / (double) N;
+        double d = pr.tilt * std::log2 (f / 1000.0);
+        for (auto& p : pr.pk)
+            if (p.hz > 0.0f) { const double z = std::log (f / p.hz) / (0.8 / p.q); d += p.db * std::exp (-0.5 * z * z); }
+        if (pr.lowCut > 0.0f && f < pr.lowCut)   d -= 18.0 * std::log2 (pr.lowCut / f);
+        if (pr.highCut > 0.0f && f > pr.highCut) d -= 18.0 * std::log2 (f / pr.highCut);
+        if (pr.combHz > 0.0f) d += pr.combDb * std::cos (kTwoPi * f / pr.combHz);
+        db[k] = (float) d;
+    }
+    db[0] = db[1];
+    double sum = 0.0, wsum = 0.0;                                   // mean over log frequency, 100 Hz .. 10 kHz
+    for (int k = 1; k <= half; ++k)
+    {
+        const double f = (double) k * sampleRate / (double) N;
+        if (f < 100.0 || f > 10000.0) continue;
+        sum += db[k] / f; wsum += 1.0 / f;
+    }
+    const float mean = wsum > 0.0 ? (float) (sum / wsum) : 0.0f;
+    for (int k = 0; k <= half; ++k) db[k] = std::clamp (db[k] - 0.6f * mean, -30.0f, 18.0f);
+}
+
+//==============================================================================
 // Formant shifter: STFT with cepstral spectral-envelope estimation. The spectral envelope is warped
 // along the frequency axis while the fine structure (harmonics, i.e. the pitch) is left untouched.
-// Always adds a fixed latency (latencySamples()); with shift == 0 it is a pure delay.
+// An optional "character" profile is applied to the same spectrum. Always adds a fixed latency
+// (latencySamples()); with shift == 0 and no profile it is a pure delay.
 class FormantShifter
 {
 public:
@@ -324,7 +428,8 @@ public:
         re_.assign ((size_t) N_, 0.0f); im_.assign ((size_t) N_, 0.0f);
         lm_.assign ((size_t) N_, 0.0f); cim_.assign ((size_t) N_, 0.0f);
         env_.assign ((size_t) N_ / 2 + 1, 0.0f);
-        pos_ = 0; count_ = 0;
+        profDb_.assign ((size_t) N_ / 2 + 1, 0.0f); gain_.assign ((size_t) N_ / 2 + 1, 1.0f);
+        profId_ = -1; pos_ = 0; count_ = 0;
         return N_ - 1;
     }
 
@@ -337,7 +442,7 @@ public:
         pos_ = 0; count_ = 0;
     }
 
-    void process (float inL, float inR, float shiftSemis, float detailMs, float& outL, float& outR)
+    void process (float inL, float inR, float shiftSemis, float detailMs, int profile, float profileAmount, float& outL, float& outR)
     {
         in_[0][(size_t) pos_] = inL; in_[1][(size_t) pos_] = inR;
         pos_ = (pos_ + 1) & mask_;
@@ -346,15 +451,25 @@ public:
             count_ = 0;
             const float a = std::exp2 (shiftSemis * (1.0f / 12.0f));
             const int Q = std::clamp ((int) std::lround (detailMs * 0.001 * sr_), 8, N_ / 8);
-            frame (0, a, Q);
-            frame (1, a, Q);
+            const bool useProfile = profileAmount > 0.002f;
+            if (useProfile) updateGain (profile, profileAmount);
+            frame (0, a, Q, useProfile);
+            frame (1, a, Q, useProfile);
         }
         outL = acc_[0][(size_t) pos_]; outR = acc_[1][(size_t) pos_];
         acc_[0][(size_t) pos_] = 0.0f;  acc_[1][(size_t) pos_] = 0.0f;
     }
 
 private:
-    void frame (int ch, float a, int Q)
+    void updateGain (int profile, float amount)
+    {
+        profile = std::clamp (profile, 0, kNumProfiles - 1);
+        if (profile != profId_) { profileResponseDb (kProfiles[profile], N_, sr_, profDb_.data()); profId_ = profile; }
+        const float k = 0.11512925f * amount;                      // ln(10)/20
+        for (size_t i = 0; i < gain_.size(); ++i) gain_[i] = std::exp (profDb_[i] * k);
+    }
+
+    void frame (int ch, float a, int Q, bool useProfile)
     {
         float* re = re_.data(); float* im = im_.data();
         for (int j = 0; j < N_; ++j)
@@ -362,53 +477,161 @@ private:
             re[j] = in_[ch][(size_t) ((pos_ + j) & mask_)] * win_[(size_t) j];
             im[j] = 0.0f;
         }
-        if (std::abs (a - 1.0f) > 1e-4f) spectral (re, im, a, Q);
+        const bool warp = std::abs (a - 1.0f) > 1e-4f;
+        if (warp || useProfile) spectral (re, im, a, Q, warp, useProfile);
         for (int j = 0; j < N_; ++j)
             acc_[ch][(size_t) ((pos_ + j) & mask_)] += re[j] * win_[(size_t) j] * norm_;
     }
 
-    void spectral (float* re, float* im, float a, int Q)
+    void spectral (float* re, float* im, float a, int Q, bool warp, bool useProfile)
     {
         const int half = N_ / 2;
         fft_.forward (re, im);
 
-        float* lm = lm_.data(); float* cre = lm_.data(); float* cim = cim_.data();
-        for (int k = 0; k <= half; ++k) lm[k] = 0.5f * std::log (re[k] * re[k] + im[k] * im[k] + 1e-12f);
-        for (int k = 1; k < half; ++k) lm[N_ - k] = lm[k];
-        std::fill (cim_.begin(), cim_.end(), 0.0f);
-
-        fft_.inverse (cre, cim);                                // real cepstrum
-        const float taperStart = 0.75f * (float) Q;
-        for (int n = 0; n < N_; ++n)
+        if (warp)
         {
-            const int q = std::min (n, N_ - n);
-            float w = 0.0f;
-            if (q < Q) w = q < taperStart ? 1.0f : 0.5f + 0.5f * std::cos ((float) kPiF * ((float) q - taperStart) / ((float) Q - taperStart));
-            cre[n] *= w; cim[n] = 0.0f;
-        }
-        fft_.forward (cre, cim);                                // smoothed log-magnitude (the envelope)
-        for (int k = 0; k <= half; ++k) env_[(size_t) k] = cre[k];
+            float* lm = lm_.data(); float* cre = lm_.data(); float* cim = cim_.data();
+            for (int k = 0; k <= half; ++k) lm[k] = 0.5f * std::log (re[k] * re[k] + im[k] * im[k] + 1e-12f);
+            for (int k = 1; k < half; ++k) lm[N_ - k] = lm[k];
+            std::fill (cim_.begin(), cim_.end(), 0.0f);
 
-        for (int k = 0; k <= half; ++k)
-        {
-            const float src = (float) k / a;
-            const int i0 = (int) src;
-            float v;
-            if (i0 >= half) v = env_[(size_t) half];
-            else { const float fr = src - (float) i0; v = env_[(size_t) i0] + fr * (env_[(size_t) i0 + 1] - env_[(size_t) i0]); }
-            const float g = std::exp (std::clamp (v - env_[(size_t) k], -3.0f, 3.0f));
-            re[k] *= g; im[k] *= g;
-            if (k > 0 && k < half) { re[N_ - k] *= g; im[N_ - k] *= g; }
+            fft_.inverse (cre, cim);                                // real cepstrum
+            const float taperStart = 0.75f * (float) Q;
+            for (int n = 0; n < N_; ++n)
+            {
+                const int q = std::min (n, N_ - n);
+                float w = 0.0f;
+                if (q < Q) w = q < taperStart ? 1.0f : 0.5f + 0.5f * std::cos ((float) kPiF * ((float) q - taperStart) / ((float) Q - taperStart));
+                cre[n] *= w; cim[n] = 0.0f;
+            }
+            fft_.forward (cre, cim);                                // smoothed log-magnitude (the envelope)
+            for (int k = 0; k <= half; ++k) env_[(size_t) k] = cre[k];
+
+            for (int k = 0; k <= half; ++k)
+            {
+                const float src = (float) k / a;
+                const int i0 = (int) src;
+                float v;
+                if (i0 >= half) v = env_[(size_t) half];
+                else { const float fr = src - (float) i0; v = env_[(size_t) i0] + fr * (env_[(size_t) i0 + 1] - env_[(size_t) i0]); }
+                const float g = std::exp (std::clamp (v - env_[(size_t) k], -3.0f, 3.0f));
+                re[k] *= g; im[k] *= g;
+                if (k > 0 && k < half) { re[N_ - k] *= g; im[N_ - k] *= g; }
+            }
         }
+        if (useProfile)
+            for (int k = 0; k <= half; ++k)
+            {
+                const float g = gain_[(size_t) k];
+                re[k] *= g; im[k] *= g;
+                if (k > 0 && k < half) { re[N_ - k] *= g; im[N_ - k] *= g; }
+            }
         fft_.inverse (re, im);
     }
 
     static constexpr double kPiF = 3.14159265358979323846;
     double sr_ = 48000.0;
-    int N_ = 2048, H_ = 512, mask_ = 2047, pos_ = 0, count_ = 0;
+    int N_ = 2048, H_ = 512, mask_ = 2047, pos_ = 0, count_ = 0, profId_ = -1;
     float norm_ = 1.0f;
     FFT fft_;
-    std::vector<float> win_, in_[2], acc_[2], re_, im_, lm_, cim_, env_;
+    std::vector<float> win_, in_[2], acc_[2], re_, im_, lm_, cim_, env_, profDb_, gain_;
+};
+
+//==============================================================================
+// "Grit": drive + saturation with a crunchy high-frequency pre-emphasis, asymmetric bias for even harmonics,
+// and (above ~50 %) bit/sample-rate crushing. Antiderivative anti-aliasing keeps the saturator clean.
+class GritChannel
+{
+public:
+    void reset() { lp_ = v1_ = dcX_ = dcY_ = tone_ = held_ = 0.0f; holdCount_ = 0; }
+
+    float process (float x, float amount, float lpCoef, float toneCoef)
+    {
+        const float a = amount;
+        lp_ += lpCoef * (x - lp_);
+        const float u = x + 2.2f * a * (x - lp_);                       // crunch: push highs into the clipper
+        const float g = 1.0f + 30.0f * a * a;
+        const float v = g * u + 0.25f * a;                              // bias -> even harmonics
+        const float d = v - v1_;
+        float y = std::abs (d) < 1e-4f ? std::tanh (0.5f * (v + v1_)) : (logCosh (v) - logCosh (v1_)) / d;
+        v1_ = v;
+        const float dc = y - dcX_ + 0.995f * dcY_; dcX_ = y; dcY_ = dc; y = dc;
+        y /= std::pow (g, 0.35f);
+        tone_ += toneCoef * (y - tone_); y = a > 0.5f ? tone_ : y;      // tame fizz when it gets heavy
+
+        if (a > 0.5f)                                                   // crush: fewer bits, lower sample rate
+        {
+            const float c = (a - 0.5f) * 2.0f;
+            const float levels = std::exp2 (15.0f - 10.0f * c);
+            const int hold = 1 + (int) (c * 3.0f);
+            if (holdCount_ == 0) held_ = std::round (y * levels) / levels;
+            holdCount_ = (holdCount_ + 1) % hold;
+            y += 0.65f * c * (held_ - y);
+        }
+        return y;
+    }
+
+private:
+    static float logCosh (float x) { const float ax = std::abs (x); return ax + std::log1p (std::exp (-2.0f * ax)) - 0.6931472f; }
+    float lp_ = 0, v1_ = 0, dcX_ = 0, dcY_ = 0, tone_ = 0, held_ = 0; int holdCount_ = 0;
+};
+
+//==============================================================================
+// Low cut / high cut: cascades of 2nd-order Butterworth sections (double precision).
+// 1 section = 12 dB/oct ... 16 sections = 192 dB/oct ("brickwall").
+inline int cutSections (int slope)
+{
+    static const int s[7] = { 1, 2, 3, 4, 6, 8, 16 };
+    return s[std::clamp (slope, 0, 6)];
+}
+
+class CutFilter
+{
+public:
+    void reset() { for (auto& ch : lp_) for (auto& b : ch) b.z1 = b.z2 = 0.0; for (auto& ch : hp_) for (auto& b : ch) b.z1 = b.z2 = 0.0; }
+
+    // sections == 0 switches that filter off
+    void setLowCut  (double hz, int sections, double sr) { configure (hp_, hpSections_, hpActive_, hz, sections, sr, true); }
+    void setHighCut (double hz, int sections, double sr) { configure (lp_, lpSections_, lpActive_, hz, sections, sr, false); }
+
+    void process (float& l, float& r)
+    {
+        double a = l, b = r;
+        for (int k = 0; k < hpSections_; ++k) { a = hp_[0][(size_t) k].run (a); b = hp_[1][(size_t) k].run (b); }
+        for (int k = 0; k < lpSections_; ++k) { a = lp_[0][(size_t) k].run (a); b = lp_[1][(size_t) k].run (b); }
+        l = (float) a; r = (float) b;
+    }
+
+private:
+    struct Biquad
+    {
+        double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0;
+        double run (double x) { const double y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; return y; }
+    };
+    using Cascade = std::array<std::array<Biquad, 16>, 2>;
+
+    static void configure (Cascade& c, int& activeSections, bool& wasActive, double hz, int sections, double sr, bool highpass)
+    {
+        if (sections <= 0) { activeSections = 0; wasActive = false; return; }
+        if (! wasActive) for (auto& ch : c) for (auto& b : ch) b.z1 = b.z2 = 0.0;      // fresh state when a filter switches on
+        wasActive = true; activeSections = std::min (sections, 16);
+        const double fc = std::clamp (hz, 10.0, 0.45 * sr);
+        const double w0 = kTwoPi * fc / sr, cw = std::cos (w0), sw = std::sin (w0);
+        const int n = 2 * activeSections;
+        for (int k = 0; k < activeSections; ++k)
+        {
+            const double q = 1.0 / (2.0 * std::sin (3.14159265358979323846 * (2 * k + 1) / (2.0 * n)));
+            const double alpha = sw / (2.0 * q), a0 = 1.0 + alpha;
+            Biquad bq;
+            bq.a1 = -2.0 * cw / a0; bq.a2 = (1.0 - alpha) / a0;
+            if (highpass) { bq.b0 = (1.0 + cw) * 0.5 / a0; bq.b1 = -(1.0 + cw) / a0; bq.b2 = bq.b0; }
+            else          { bq.b0 = (1.0 - cw) * 0.5 / a0; bq.b1 = (1.0 - cw) / a0;  bq.b2 = bq.b0; }
+            for (int ch = 0; ch < 2; ++ch) { bq.z1 = c[(size_t) ch][(size_t) k].z1; bq.z2 = c[(size_t) ch][(size_t) k].z2; c[(size_t) ch][(size_t) k] = bq; }
+        }
+    }
+
+    Cascade hp_, lp_;
+    int hpSections_ = 0, lpSections_ = 0; bool hpActive_ = false, lpActive_ = false;
 };
 
 //==============================================================================
@@ -452,14 +675,22 @@ inline float modMap (float s, bool sourceIsBipolar, int polarity)
     switch (polarity) { case PolUniPos: return s; case PolUniNeg: return -s; default: return 2.0f * s - 1.0f; }
 }
 
+// Processing modules that can be put in any order. The Output section (gain / width / mix / bypass) always comes last.
+enum ChainModule { ModPitch = 0, ModFormant, ModFreq, ModDelay, ModFilter, kNumChain };
+
 struct Params
 {
     bool  bypass = false;
     bool  lfo1On = true, lfo2On = true, envOn = true, curveOn = true;   // section on/off (off = source outputs 0)
-    bool  pitchOn = false, freqOn = false, formantOn = false, echoOn = true;
-    float semis = 0, cents = 0, grainMs = 50;
-    float formantShift = 0, formantDetailMs = 2.0f;
-    float freqHz = 0, spread = 0;
+    bool  pitchOn = false, freqOn = false, formantOn = false, echoOn = true, filterOn = false;
+    int   order[kNumChain] = { ModPitch, ModFormant, ModFreq, ModDelay, ModFilter };   // processing order (a permutation)
+
+    float semis = 0, cents = 0, grainMs = 50, pitchMix = 1;
+    float formantShift = 0, formantDetailMs = 2.0f, formantMix = 1, charAmount = 0, grit = 0;
+    int   charProfile = 0;
+    float freqHz = 0, spread = 0, freqMix = 1;
+    float lowCutHz = 20, highCutHz = 20000, filterMix = 1;
+    int   lowCutSlope = 0, highCutSlope = 0;
 
     int   lfo1Shape = 0, lfo2Shape = 0;
     float lfo1Rate = 1, lfo1ToPitch = 0, lfo1ToFreq = 0;
@@ -472,9 +703,24 @@ struct Params
     float curveTimeMs = 1000, curveThreshDb = -30, curveToPitch = 0, curveToFreq = 0, curveToFormant = 0;
     const std::atomic<float>* curve = nullptr;          // kCurvePoints values, may be null
 
+    // delay: mode 0 = milliseconds, 1 = note, 2 = dotted, 3 = triplet (division 0..6 = 1/1 .. 1/64, tempo from bpm)
     float delayMs = 250, feedback = 0, echo = 0;
+    int   delayMode = 0, delayDiv = 2;
+    double bpm = 120.0;
+
     float mix = 1, width = 1, outDb = 0;
 };
+
+// Delay time in milliseconds for the current mode / division / tempo.
+inline float delayTimeMs (const Params& p)
+{
+    if (p.delayMode == 0) return p.delayMs;
+    static const double beats[7] = { 4.0, 2.0, 1.0, 0.5, 0.25, 0.125, 0.0625 };       // 1/1 .. 1/64 note, in quarter-note beats
+    double ms = 60000.0 / std::max (20.0, p.bpm) * beats[std::clamp (p.delayDiv, 0, 6)];
+    if (p.delayMode == 2) ms *= 1.5;
+    else if (p.delayMode == 3) ms *= 2.0 / 3.0;
+    return (float) ms;
+}
 
 // Values the UI reads to draw live modulation (written by the audio thread, relaxed atomics).
 struct Display
@@ -485,15 +731,18 @@ struct Display
 class Engine
 {
 public:
+    static constexpr float kMaxDelaySeconds = 10.5f;
+
     void prepare (double sampleRate)
     {
         sr_ = sampleRate;
         pitch_.prepare (sr_);
         latency_ = formant_.prepare (sr_);
-        delay_.prepare (sr_, 1.1f);
+        delay_.prepare (sr_, kMaxDelaySeconds);
         dryDelay_.prepare (sr_, 0.2f);
-        for (auto* s : { &smSemis_, &smHz_, &smSpread_, &smPitchOn_, &smFreqOn_, &smMix_, &smOut_, &smGrain_,
-                         &smFormant_, &smEchoOn_, &smWidth_ })
+        formantDry_.prepare (sr_, 0.2f);
+        for (auto* s : { &smSemis_, &smHz_, &smSpread_, &smPitchAmt_, &smFreqAmt_, &smFormAmt_, &smFilterAmt_, &smMix_, &smOut_, &smGrain_,
+                         &smFormant_, &smEchoOn_, &smWidth_, &smChar_, &smGrit_ })
             s->setTime (6.0, sr_);
         smBypass_.setTime (15.0, sr_);
         smDelay_.setTime (60.0, sr_);
@@ -505,27 +754,43 @@ public:
 
     void reset()
     {
-        pitch_.reset(); formant_.reset(); delay_.reset(); dryDelay_.reset();
-        fsL_.reset(); fsR_.reset(); lfo1_.reset(); lfo2_.reset();
+        pitch_.reset(); formant_.reset(); delay_.reset(); dryDelay_.reset(); formantDry_.reset();
+        fsL_.reset(); fsR_.reset(); lfo1_.reset(); lfo2_.reset(); cut_.reset(); gritL_.reset(); gritR_.reset();
         env_ = 0.0f; fbL_ = fbR_ = 0.0f; dcInL_ = dcInR_ = dcOutL_ = dcOutR_ = 0.0f;
         curvePos_ = 0.0; curveRunning_ = false; det_ = 0.0f; armed_ = true; holdoff_ = 0;
-        smSemis_.snap (0); smHz_.snap (0); smSpread_.snap (0); smPitchOn_.snap (0); smFreqOn_.snap (0);
-        smFormant_.snap (0); smEchoOn_.snap (1); smWidth_.snap (1); smCurve_.snap (0); smBypass_.snap (0);
+        smSemis_.snap (0); smHz_.snap (0); smSpread_.snap (0); smPitchAmt_.snap (0); smFreqAmt_.snap (0); smFormAmt_.snap (0); smFilterAmt_.snap (0);
+        smFormant_.snap (0); smEchoOn_.snap (1); smWidth_.snap (1); smCurve_.snap (0); smBypass_.snap (0); smChar_.snap (0); smGrit_.snap (0);
         smMix_.snap (1); smOut_.snap (1); smDelay_.snap (250.0f * (float) sr_ * 0.001f); smGrain_.snap (50.0f * (float) sr_ * 0.001f);
+        lowLog_ = std::log2 (20.0f); highLog_ = std::log2 (20000.0f);
         firstBlock_ = true;
     }
 
     void process (float* l, float* r, int numSamples, const Params& p)
     {
+        const float delayMsNow = std::clamp (delayTimeMs (p), 1.0f, kMaxDelaySeconds * 1000.0f - 50.0f);
         if (firstBlock_)
         {
             smSemis_.snap (p.semis + p.cents * 0.01f); smHz_.snap (p.freqHz); smSpread_.snap (p.spread);
-            smPitchOn_.snap (p.pitchOn ? 1.0f : 0.0f); smFreqOn_.snap (p.freqOn ? 1.0f : 0.0f);
+            smPitchAmt_.snap (p.pitchOn ? p.pitchMix : 0.0f); smFreqAmt_.snap (p.freqOn ? p.freqMix : 0.0f);
+            smFormAmt_.snap (p.formantOn ? p.formantMix : 0.0f); smFilterAmt_.snap (p.filterOn ? p.filterMix : 0.0f);
             smFormant_.snap (p.formantOn ? p.formantShift : 0.0f); smEchoOn_.snap (p.echoOn ? 1.0f : 0.0f);
+            smChar_.snap (p.formantOn ? p.charAmount : 0.0f); smGrit_.snap (p.formantOn ? p.grit : 0.0f);
             smWidth_.snap (p.width); smBypass_.snap (p.bypass ? 1.0f : 0.0f);
             smMix_.snap (p.mix); smOut_.snap (dbToGain (p.outDb));
-            smDelay_.snap (p.delayMs * (float) sr_ * 0.001f); smGrain_.snap (p.grainMs * (float) sr_ * 0.001f);
+            smDelay_.snap (delayMsNow * (float) sr_ * 0.001f); smGrain_.snap (p.grainMs * (float) sr_ * 0.001f);
+            lowLog_ = std::log2 (std::max (20.0f, p.lowCutHz)); highLog_ = std::log2 (std::max (20.0f, p.highCutHz));
             firstBlock_ = false;
+        }
+
+        // filter cutoffs glide in the log domain; coefficients are refreshed once per call (control rate)
+        {
+            const float k = 1.0f - std::exp (-(float) numSamples / (0.02f * (float) sr_));
+            lowLog_  += k * (std::log2 (std::max (20.0f, p.lowCutHz))  - lowLog_);
+            highLog_ += k * (std::log2 (std::max (20.0f, p.highCutHz)) - highLog_);
+            const bool lowActive  = p.lowCutHz  > 20.5f;
+            const bool highActive = p.highCutHz < 19500.0f;
+            cut_.setLowCut  (std::exp2 ((double) lowLog_),  lowActive  ? cutSections (p.lowCutSlope)  : 0, sr_);
+            cut_.setHighCut (std::exp2 ((double) highLog_), highActive ? cutSections (p.highCutSlope) : 0, sr_);
         }
 
         const float aAtt = std::exp (-1.0f / (std::max (0.05f, p.envAttackMs)  * 0.001f * (float) sr_));
@@ -535,6 +800,14 @@ public:
         const float curveStep = (float) (1.0 / std::max (1.0, (double) p.curveTimeMs * 0.001 * sr_));
         const float trigThr   = dbToGain (p.curveThreshDb);
         const float detRel    = std::exp (-1.0f / (0.02f * (float) sr_));
+        const float gritLp    = 1.0f - std::exp (-6.2831853f * 1500.0f / (float) sr_);
+        const float gritTone  = 1.0f - std::exp (-6.2831853f * 9000.0f / (float) sr_);
+        const float lat       = (float) latency_;
+        // The feedback tap is shortened by the latency the repeat will have accumulated before it reaches the delay again
+        // (the formant stage's latency, if it sits ahead of the delay in the chain), so repeats stay on the tempo grid.
+        int posFormant = 0, posDelay = 0;
+        for (int i = 0; i < kNumChain; ++i) { if (p.order[i] == ModFormant) posFormant = i; if (p.order[i] == ModDelay) posDelay = i; }
+        const float latBeforeDelay = posFormant < posDelay ? lat : 0.0f;
         float m1 = 0, m2 = 0, e = 0, curveVal = 0;
 
         for (int n = 0; n < numSamples; ++n)
@@ -585,6 +858,7 @@ public:
                 curveVal = smCurve_.next (0.0f);
             }
 
+            // --- per-sample control values
             const float baseSemis = smSemis_.next (p.semis + p.cents * 0.01f);
             const float baseHz    = smHz_.next (p.freqHz);
             const float st = std::clamp (baseSemis + m1 * p.lfo1ToPitch + m2 * p.lfo2ToPitch + e * p.envToPitch + curveVal * p.curveToPitch, -48.0f, 48.0f);
@@ -592,57 +866,89 @@ public:
             const float ratio = std::exp2 (st * (1.0f / 12.0f));
             const float fShift = smFormant_.next (p.formantOn ? std::clamp (p.formantShift + curveVal * p.curveToFormant, -24.0f, 24.0f) : 0.0f);
 
-            const float pitchAmt = smPitchOn_.next (p.pitchOn ? 1.0f : 0.0f);
-            const float freqAmt  = smFreqOn_.next (p.freqOn ? 1.0f : 0.0f);
-            const float spread   = smSpread_.next (p.spread);
-            const float grain    = smGrain_.next (p.grainMs * (float) sr_ * 0.001f);
-            const float echoAmt  = smEchoOn_.next (p.echoOn ? 1.0f : 0.0f);
+            const float pitchAmt  = smPitchAmt_.next (p.pitchOn ? p.pitchMix : 0.0f);
+            const float freqAmt   = smFreqAmt_.next (p.freqOn ? p.freqMix : 0.0f);
+            const float formAmt   = smFormAmt_.next (p.formantOn ? p.formantMix : 0.0f);
+            const float filtAmt   = smFilterAmt_.next (p.filterOn ? p.filterMix : 0.0f);
+            const float charAmt   = smChar_.next (p.formantOn ? p.charAmount : 0.0f);
+            const float gritAmt   = smGrit_.next (p.formantOn ? p.grit : 0.0f);
+            const float spread    = smSpread_.next (p.spread);
+            const float grain     = smGrain_.next (p.grainMs * (float) sr_ * 0.001f);
+            const float echoAmt   = smEchoOn_.next (p.echoOn ? 1.0f : 0.0f);
+            const float delaySmp  = smDelay_.next (delayMsNow * (float) sr_ * 0.001f);
 
-            // --- shifter chain (with feedback from the echo line, so repeats get shifted again)
-            const float xL = inL + fbL_, xR = inR + fbR_;
+            // --- the module chain, in the user's order. Echo repeats return to the chain input (so they get re-processed).
+            float xL = inL + fbL_, xR = inR + fbR_;
 
-            float pL, pR;
-            pitch_.process (xL, xR, ratio, grain, pL, pR);          // always runs so its buffer stays warm
-            pL = xL + pitchAmt * (pL - xL);
-            pR = xR + pitchAmt * (pR - xR);
-
-            float qL, qR;
-            formant_.process (pL, pR, fShift, p.formantDetailMs, qL, qR);   // fixed latency; shift 0 = pure delay
-
-            const float fL = fsL_.process (qL, (double) hz, sr_);
-            const float fR = fsR_.process (qR, (double) (hz * (1.0f - 2.0f * spread)), sr_);
-            const float sL = qL + freqAmt * (fL - qL);
-            const float sR = qR + freqAmt * (fR - qR);
-
-            // --- echo / feedback line
-            delay_.write (sL, sR);
-            float dL, dR;
-            delay_.read (smDelay_.next (p.delayMs * (float) sr_ * 0.001f), dL, dR);
-            delay_.advance();
-
-            float wetL = sL + echoAmt * p.echo * dL;
-            float wetR = sR + echoAmt * p.echo * dR;
-
-            fbL_ = dcBlock (std::tanh (dL * fb), dcInL_, dcOutL_) * echoAmt;
-            fbR_ = dcBlock (std::tanh (dR * fb), dcInR_, dcOutR_) * echoAmt;
-
-            // --- stereo width of the processed signal (mid/side)
-            const float w = smWidth_.next (p.width);
-            const float mid = 0.5f * (wetL + wetR), side = 0.5f * (wetL - wetR) * w;
-            wetL = mid + side; wetR = mid - side;
+            for (int slot = 0; slot < kNumChain; ++slot)
+            {
+                switch (p.order[slot])
+                {
+                    case ModPitch:
+                    {
+                        float pL, pR;
+                        pitch_.process (xL, xR, ratio, grain, pL, pR);          // always runs so its buffer stays warm
+                        xL += pitchAmt * (pL - xL); xR += pitchAmt * (pR - xR);
+                        break;
+                    }
+                    case ModFormant:
+                    {
+                        float qL, qR;
+                        formant_.process (xL, xR, fShift, p.formantDetailMs, p.charProfile, charAmt, qL, qR);   // fixed latency
+                        formantDry_.write (xL, xR);
+                        float dL, dR;
+                        formantDry_.read ((float) latency_, dL, dR);
+                        formantDry_.advance();
+                        if (gritAmt > 0.001f) { qL = gritL_.process (qL, gritAmt, gritLp, gritTone); qR = gritR_.process (qR, gritAmt, gritLp, gritTone); }
+                        xL = dL + formAmt * (qL - dL); xR = dR + formAmt * (qR - dR);
+                        break;
+                    }
+                    case ModFreq:
+                    {
+                        const float fL = fsL_.process (xL, (double) hz, sr_);
+                        const float fR = fsR_.process (xR, (double) (hz * (1.0f - 2.0f * spread)), sr_);
+                        xL += freqAmt * (fL - xL); xR += freqAmt * (fR - xR);
+                        break;
+                    }
+                    case ModDelay:
+                    {
+                        delay_.write (xL, xR);
+                        float dL, dR, fL2, fR2;
+                        delay_.read (delaySmp, dL, dR);                                          // audible echo: exactly the set time after the dry signal
+                        delay_.read (std::max (1.0f, delaySmp - latBeforeDelay), fL2, fR2);      // feedback tap (see above)
+                        delay_.advance();
+                        xL += echoAmt * p.echo * dL; xR += echoAmt * p.echo * dR;
+                        fbL_ = dcBlock (std::tanh (fL2 * fb), dcInL_, dcOutL_) * echoAmt;
+                        fbR_ = dcBlock (std::tanh (fR2 * fb), dcInR_, dcOutR_) * echoAmt;
+                        break;
+                    }
+                    case ModFilter:
+                    {
+                        float fL = xL, fR = xR;
+                        cut_.process (fL, fR);
+                        xL += filtAmt * (fL - xL); xR += filtAmt * (fR - xR);
+                        break;
+                    }
+                    default: break;
+                }
+            }
 
             // --- dry path is delayed to line up with the (latent) wet path
             dryDelay_.write (inL, inR);
             float dryL, dryR;
-            dryDelay_.read ((float) latency_, dryL, dryR);
+            dryDelay_.read (lat, dryL, dryR);
             dryDelay_.advance();
 
+            // --- output: mix, stereo width (mid/side), gain, bypass
             const float mix = smMix_.next (p.mix);
-            const float g   = smOut_.next (dbToGain (p.outDb));
+            float oL = dryL + mix * (xL - dryL), oR = dryR + mix * (xR - dryR);
+            const float w = smWidth_.next (p.width);
+            const float mid = 0.5f * (oL + oR), side = 0.5f * (oL - oR) * w;
+            const float g = smOut_.next (dbToGain (p.outDb));
+            oL = (mid + side) * g; oR = (mid - side) * g;
             const float bp = smBypass_.next (p.bypass ? 1.0f : 0.0f);
-            const float outL = (dryL + mix * (wetL - dryL)) * g, outR = (dryR + mix * (wetR - dryR)) * g;
-            l[n] = sanitize (outL + bp * (dryL - outL));
-            r[n] = sanitize (outR + bp * (dryR - outR));
+            l[n] = sanitize (oL + bp * (dryL - oL));
+            r[n] = sanitize (oR + bp * (dryR - oR));
         }
 
         display.lfo1.store (m1, std::memory_order_relaxed);  display.lfo1Phase.store (lfo1_.phase(), std::memory_order_relaxed);
@@ -667,11 +973,14 @@ private:
     int latency_ = 0;
     GrainPitchShifter pitch_;
     FormantShifter formant_;
-    StereoDelay delay_, dryDelay_;
+    StereoDelay delay_, dryDelay_, formantDry_;
     FreqShifter fsL_, fsR_;
+    CutFilter cut_;
+    GritChannel gritL_, gritR_;
     Lfo lfo1_, lfo2_;
-    Smoother smSemis_, smHz_, smSpread_, smPitchOn_, smFreqOn_, smMix_, smOut_, smDelay_, smGrain_, smFormant_, smEchoOn_, smWidth_, smCurve_, smBypass_;
-    float env_ = 0, fbL_ = 0, fbR_ = 0, dcInL_ = 0, dcInR_ = 0, dcOutL_ = 0, dcOutR_ = 0;
+    Smoother smSemis_, smHz_, smSpread_, smPitchAmt_, smFreqAmt_, smFormAmt_, smFilterAmt_, smMix_, smOut_, smDelay_, smGrain_,
+             smFormant_, smEchoOn_, smWidth_, smCurve_, smBypass_, smChar_, smGrit_;
+    float env_ = 0, fbL_ = 0, fbR_ = 0, dcInL_ = 0, dcInR_ = 0, dcOutL_ = 0, dcOutR_ = 0, lowLog_ = 4.32f, highLog_ = 14.3f;
     double curvePos_ = 0.0; bool curveRunning_ = false; float det_ = 0.0f; bool armed_ = true; int holdoff_ = 0;
     bool firstBlock_ = true;
 };

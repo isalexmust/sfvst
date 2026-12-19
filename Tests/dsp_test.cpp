@@ -76,6 +76,8 @@ int main()
         { Params p; p.formantOn = true; p.formantShift = 0;   render ("fm_0",   p, src, src, sr); }
         { Params p; p.formantOn = true; p.formantShift = 12;  render ("fm_up",  p, src, src, sr); }
         { Params p; p.formantOn = true; p.formantShift = -12; render ("fm_dn",  p, src, src, sr); }
+        { Params p; p.formantOn = true; p.formantShift = 24;  render ("fm_up24", p, src, src, sr); }
+        { Params p; p.formantOn = true; p.formantShift = -24; render ("fm_dn24", p, src, src, sr); }
         { Params p; render ("fm_ref", p, src, src, sr); }
         FILE* sf = fopen ("/tmp/fm_src.f32", "wb"); fwrite (src.data(), 4, src.size(), sf); fclose (sf);
     }
@@ -111,6 +113,103 @@ int main()
             for (int pol = 0; pol < 3; ++pol)
                 for (float v : vals) fprintf (mf, "%d %d %.3f %.4f\n", bip, pol, v, modMap (v, bip != 0, pol));
         fclose (mf);
+    }
+
+
+    // ---- reorderable chain: pitch +12 st then freq +160 Hz  vs  freq +160 Hz then pitch +12 st
+    {
+        Params p; p.pitchOn = true; p.semis = 12; p.freqOn = true; p.freqHz = 160;
+        render ("chain_pf", p, s440, s440, sr);                                   // default order: 440 -> 880 -> 1040 Hz
+        p.order[0] = ModFreq; p.order[1] = ModFormant; p.order[2] = ModPitch;     // freq first: 440 -> 600 -> 1200 Hz
+        render ("chain_fp", p, s440, s440, sr);
+    }
+
+    // ---- character profiles (white noise through the formant stage, profile at 100 % vs 0 %)
+    {
+        std::mt19937 rng (7); std::uniform_real_distribution<float> d (-0.3f, 0.3f);
+        std::vector<float> nz ((size_t) N * 2); for (auto& v : nz) v = d (rng);
+        { Params p; p.formantOn = true; p.charAmount = 0.0f; render ("char_ref", p, nz, nz, sr); }
+        int tel = -1, bottle = -1, ogre = -1;
+        for (int i = 0; i < kNumProfiles; ++i) { const std::string n = kProfiles[i].name; if (n == "Telephone") tel = i; if (n == "Bottle") bottle = i; if (n == "Ogre") ogre = i; }
+        { Params p; p.formantOn = true; p.charProfile = tel;    p.charAmount = 1.0f; render ("char_tel",    p, nz, nz, sr); }
+        { Params p; p.formantOn = true; p.charProfile = bottle; p.charAmount = 1.0f; render ("char_bottle", p, nz, nz, sr); }
+        { Params p; p.formantOn = true; p.charProfile = ogre;   p.charAmount = 0.5f; render ("char_ogre",   p, nz, nz, sr); }
+        FILE* pf = fopen ("/tmp/profiles.txt", "w");
+        std::vector<float> db ((size_t) 1025);
+        for (int i = 0; i < kNumProfiles; ++i)
+        {
+            profileResponseDb (kProfiles[i], 2048, sr, db.data());
+            float lo = 1e9f, hi = -1e9f; for (float v : db) { lo = std::min (lo, v); hi = std::max (hi, v); }
+            fprintf (pf, "%d %s %.2f %.2f\n", i, kProfiles[i].name, lo, hi);
+        }
+        fclose (pf);
+    }
+
+    // ---- grit: 220 Hz sine through the formant module's saturator
+    {
+        auto s220 = sine (220, sr, N, 0.3f);
+        { Params p; p.formantOn = true; p.grit = 0.0f; render ("grit_0",   p, s220, s220, sr); }
+        { Params p; p.formantOn = true; p.grit = 0.3f; render ("grit_30",  p, s220, s220, sr); }
+        { Params p; p.formantOn = true; p.grit = 0.6f; render ("grit_60",  p, s220, s220, sr); }
+        { Params p; p.formantOn = true; p.grit = 1.0f; render ("grit_100", p, s220, s220, sr); }
+    }
+
+    // ---- cut filters: white noise, low cut at 1 kHz / high cut at 8 kHz, each slope
+    {
+        std::mt19937 rng (11); std::uniform_real_distribution<float> d (-0.3f, 0.3f);
+        std::vector<float> nz ((size_t) N * 2); for (auto& v : nz) v = d (rng);
+        { Params p; p.filterOn = false; render ("cut_ref", p, nz, nz, sr); }
+        for (int sl = 0; sl < 7; ++sl)
+        {
+            Params p; p.filterOn = true; p.lowCutHz = 1000; p.lowCutSlope = sl; render (("lowcut_" + std::to_string (sl)).c_str(), p, nz, nz, sr);
+            Params q; q.filterOn = true; q.highCutHz = 8000; q.highCutSlope = sl; render (("highcut_" + std::to_string (sl)).c_str(), q, nz, nz, sr);
+        }
+        { Params p; p.filterOn = true; p.lowCutHz = 1000; p.lowCutSlope = 3; p.filterMix = 0.5f; render ("cut_mix50", p, nz, nz, sr); }
+        { Params p; p.filterOn = true; p.lowCutHz = 25; p.lowCutSlope = 6; p.highCutHz = 21000; p.highCutSlope = 6; render ("cut_extreme", p, nz, nz, sr); }
+    }
+
+    // ---- tempo-synced delay: impulse + echo, notes / dotted / triplet at 120 bpm, and feedback repeats on the grid
+    {
+        std::vector<float> imp ((size_t) (sr * 6), 0.0f); imp[1000] = 1.0f;
+        struct Case { const char* name; int mode, div; };
+        const Case cases[] = { { "dly_ms", 0, 2 }, { "dly_note4", 1, 2 }, { "dly_dot4", 2, 2 }, { "dly_trip4", 3, 2 }, { "dly_note8", 1, 3 }, { "dly_note1", 1, 0 } };
+        for (auto& c : cases) { Params p; p.echoOn = true; p.echo = 1.0f; p.delayMs = 250; p.delayMode = c.mode; p.delayDiv = c.div; p.bpm = 120.0; render (c.name, p, imp, imp, sr); }
+        // delay time changed while running (250 ms -> 1/4 note = 500 ms): the echo must still land exactly on the new time once settled
+        {
+            Engine e; e.prepare (sr);
+            std::vector<float> l = imp, r = imp;
+            Params p; p.echoOn = true; p.echo = 1.0f; p.delayMs = 250; p.bpm = 120.0;
+            std::fill (l.begin(), l.end(), 0.0f); std::fill (r.begin(), r.end(), 0.0f);
+            const size_t change = (size_t) (sr * 1.0), impulseAt = (size_t) (sr * 3.0);
+            l[impulseAt] = r[impulseAt] = 1.0f;
+            for (size_t i = 0; i < l.size(); i += 256)
+            {
+                if (i >= change) { p.delayMode = 1; p.delayDiv = 2; }
+                e.process (l.data() + i, r.data() + i, (int) std::min<size_t> (256, l.size() - i), p);
+            }
+            FILE* f = fopen ("/tmp/dly_retime.f32", "wb"); fwrite (l.data(), 4, l.size(), f); fwrite (r.data(), 4, r.size(), f); fclose (f);
+        }
+        { Params p; p.echoOn = true; p.echo = 1.0f; p.feedback = 0.6f; p.delayMode = 1; p.delayDiv = 2; p.bpm = 120.0; render ("dly_fb", p, imp, imp, sr); }
+        { Params p; p.echoOn = true; p.echo = 1.0f; p.feedback = 0.6f; p.delayMode = 1; p.delayDiv = 2; p.bpm = 120.0;
+          p.order[0] = ModDelay; p.order[1] = ModPitch; p.order[2] = ModFormant; p.order[3] = ModFreq; p.order[4] = ModFilter;
+          render ("dly_fb_first", p, imp, imp, sr); }
+    }
+
+    // ---- per-module mix
+    { Params p; p.freqOn = true; p.freqHz = 300; p.freqMix = 0.5f; render ("freq_mix50", p, s1k, s1k, sr); }
+    { Params p; p.pitchOn = true; p.semis = 12; p.pitchMix = 0.0f; render ("pitch_mix0", p, s440, s440, sr); }
+    { Params p; p.formantOn = true; p.formantShift = 12; p.formantMix = 0.0f; p.grit = 1.0f; p.charAmount = 1.0f; render ("form_mix0", p, s440, s440, sr); }
+
+    // ---- everything on, brickwall filters, shuffled order, extreme modulation (noise)
+    {
+        std::mt19937 rng (3); std::uniform_real_distribution<float> d (-1.0f, 1.0f);
+        std::vector<float> nz ((size_t) N * 2, 0.0f); for (size_t i = 0; i < nz.size(); ++i) nz[i] = (i % 24000 < 4800) ? d (rng) : 0.0f;
+        Params p; p.pitchOn = p.freqOn = p.formantOn = p.echoOn = p.filterOn = true;
+        p.semis = 9; p.freqHz = 80; p.formantShift = -20; p.charProfile = 30; p.charAmount = 1.0f; p.grit = 1.0f;
+        p.lowCutHz = 40; p.lowCutSlope = 6; p.highCutHz = 9000; p.highCutSlope = 6; p.delayMode = 3; p.delayDiv = 4; p.feedback = 0.95f; p.echo = 1.0f; p.bpm = 90;
+        p.lfo1Shape = Lfo::SampleHold; p.lfo1Rate = 30; p.lfo1ToPitch = 24; p.lfo1ToFreq = 2000; p.envToPitch = 24; p.envSensDb = 30;
+        const int orders[3][5] = { { 4, 3, 2, 1, 0 }, { 3, 1, 4, 0, 2 }, { 1, 0, 3, 4, 2 } };
+        for (int o = 0; o < 3; ++o) { for (int k = 0; k < 5; ++k) p.order[k] = orders[o][k]; render (("stress_all" + std::to_string (o)).c_str(), p, nz, nz, sr); }
     }
 
     // Stress: noise bursts, max feedback, shimmer + formant + freq shift + all modulation

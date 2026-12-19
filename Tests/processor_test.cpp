@@ -1,9 +1,11 @@
 // Offline test of the real ShiftForgeProcessor (parameters, modulation slots, presets, MIDI learn, bypass).
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "../Source/PluginProcessor.h"
+#include "../Source/PluginEditor.h"
 #include <cstdio>
 #include <cmath>
 using namespace juce;
+using sfui::DragHandle;
 
 static int failures = 0;
 static void check (const char* name, bool ok, const String& info = {})
@@ -229,18 +231,274 @@ int main()
         check ("MIDI mappings are saved with the state", p.getCcForParam (depthIdx) == 21 && p.getCcForParam (onIdx) == 22);
     }
 
+
+    // ================================================================== v0.3 =====================================================
+    // ------------------------------------------------------------------ every parameter id resolves; target menu contains the new targets
+    {
+        bool allThere = true; String bad;
+        for (int i = 0; i < kNumParams; ++i) if (p.apvts.getParameter (kParamInfo[i].id) == nullptr) { allThere = false; bad = kParamInfo[i].id; }
+        auto* menu = dynamic_cast<AudioParameterChoice*> (p.apvts.getParameter ("lfo1T1"));
+        check ("all parameter ids exist", allThere, bad);
+        check ("slot menu offers the new v0.3 targets", menu != nullptr && menu->choices.contains ("Formant: Grit") && menu->choices.contains ("Filter: Low Cut")
+                                                      && menu->choices.contains ("Formant: Character") && menu->choices.contains ("Pitch: Mix"), String (menu != nullptr ? menu->choices.size() : 0) + " entries");
+    }
+
+    // ------------------------------------------------------------------ module order changes the sound (pitch +12 st then +160 Hz = 1040 Hz; reversed = 1200 Hz)
+    {
+        p.setCurrentProgram (0);
+        setParam (p, "pitchOn", 1); setParam (p, "semis", 12); setParam (p, "freqOn", 1); setParam (p, "freqHz", 160);
+        auto domHz = [&] (const std::vector<float>& x) { double best = 0, bp = 0; for (double f = 900; f <= 1300; f += 2.0) { const double pw = powerAt (x, f); if (pw > bp) { bp = pw; best = f; } } return best; };
+        const auto a = render (p, 440.0, 3.0);
+        p.setChainOrder ({ sf::ModFreq, sf::ModPitch, sf::ModFormant, sf::ModDelay, sf::ModFilter });
+        const auto b = render (p, 440.0, 3.0);
+        const double fa = domHz (a), fb = domHz (b);
+        check ("chain order Pitch > Freq = 1040 Hz", std::abs (fa - 1040.0) < 10.0, String::formatted ("%.0f Hz", fa));
+        check ("chain order Freq > Pitch = 1200 Hz", std::abs (fb - 1200.0) < 10.0, String::formatted ("%.0f Hz", fb));
+
+        p.setChainOrder ({ 0, 0, 1, 2, 3 });     // not a permutation: ignored
+        check ("invalid chain order is ignored", p.getChainOrder()[0] == sf::ModFreq && p.getChainOrder()[1] == sf::ModPitch);
+
+        MemoryBlock mb; p.getStateInformation (mb);
+        p.setChainOrder ({ sf::ModPitch, sf::ModFormant, sf::ModFreq, sf::ModDelay, sf::ModFilter });
+        p.setStateInformation (mb.getData(), (int) mb.getSize());
+        check ("chain order is saved in the plugin state", p.getChainOrder()[0] == sf::ModFreq && p.getChainOrder()[1] == sf::ModPitch);
+
+        p.saveUserPreset ("sf_selftest_order");
+        p.setChainOrder ({ sf::ModPitch, sf::ModFormant, sf::ModFreq, sf::ModDelay, sf::ModFilter });
+        const auto f = p.getUserPresetDir().getChildFile ("sf_selftest_order.sfpreset");
+        p.loadUserPreset (f); f.deleteFile();
+        check ("chain order is saved in user presets", p.getChainOrder()[0] == sf::ModFreq && p.getChainOrder()[1] == sf::ModPitch);
+
+        for (int i = 0; i < p.getNumPrograms(); ++i) if (p.getProgramName (i).startsWith ("Chain:")) p.setCurrentProgram (i);
+        const auto o = p.getChainOrder();
+        check ("factory preset sets Formant > Delay > Freq > Pitch", o[0] == sf::ModFormant && o[1] == sf::ModDelay && o[2] == sf::ModFreq && o[3] == sf::ModPitch);
+        p.setCurrentProgram (0);
+        check ("loading another preset restores the default order", p.getChainOrder()[0] == sf::ModPitch && p.getChainOrder()[4] == sf::ModFilter);
+    }
+
+    // ------------------------------------------------------------------ tempo-synced delay (host tempo defaults to 120 bpm): 1/4 note = 500 ms, dotted 750, triplet 333.3
+    {
+        auto echoSpacing = [&] (int mode)
+        {
+            p.setCurrentProgram (0);
+            setParam (p, "pitchOn", 0); setParam (p, "echoOn", 1); setParam (p, "echo", 1); setParam (p, "feedback", 0); setParam (p, "delayMode", (float) mode); setParam (p, "delayDiv", 2);
+            AudioBuffer<float> buf (2, 512); std::vector<float> out;
+            for (int b = 0; b < 100 + 160; ++b)               // 100 silent blocks first so the delay-time smoother has settled
+            {
+                buf.clear(); if (b == 100) { buf.setSample (0, 100, 1.0f); buf.setSample (1, 100, 1.0f); }
+                MidiBuffer m; p.processBlock (buf, m);
+                if (b >= 100) for (int i = 0; i < 512; ++i) out.push_back (buf.getSample (0, i));
+            }
+            const int lat = p.getLatencySamples();
+            auto peakNear = [&] (int centre, int radius) { int best = centre; float bv = 0; for (int i = centre - radius; i <= centre + radius; ++i) if (std::abs (out[(size_t) i]) > bv) { bv = std::abs (out[(size_t) i]); best = i; } return best; };
+            const int c2 = 100 + lat + (mode == 1 ? 24000 : mode == 2 ? 36000 : 16000);
+            if (SystemStats::getEnvironmentVariable ("SF_DEBUG", {}).isNotEmpty())
+            {
+                for (int c : { 100 + lat, c2 }) { std::printf ("mode %d around %d:", mode, c); for (int i = c - 8; i <= c + 8; ++i) if (std::abs (out[(size_t) i]) > 0.01f) std::printf (" [%d]=%.3f", i, out[(size_t) i]); std::printf ("\n"); }
+            }
+            return peakNear (c2, 40) - peakNear (100 + lat, 40);
+        };
+        const int n = echoSpacing (1), d = echoSpacing (2), t = echoSpacing (3);
+        check ("delay Note 1/4 = 500 ms", std::abs (n - 24000) <= 2, String (n) + " samples");
+        check ("delay Dotted 1/4 = 750 ms", std::abs (d - 36000) <= 2, String (d) + " samples");
+        check ("delay Triplet 1/4 = 333 ms", std::abs (t - 16000) <= 2, String (t) + " samples");
+    }
+
+    // ------------------------------------------------------------------ LFO 3 delay (note-on restarts it; neutral until the delay has passed)
+    {
+        auto runLfo3 = [&] (float delayMs)
+        {
+            p.setCurrentProgram (0);
+            setParam (p, "lfo3Shape", 0); setParam (p, "lfo3Rate", 5); setParam (p, "lfo3Delay", delayMs);
+            setSlot (p, "lfo3", 1, pSemis, 0.2f, 0);
+            AudioBuffer<float> buf (2, 512);
+            // a few silent blocks first so the detector is armed, then a note-on with a click of input
+            double tNeutral = 0, tFirstMove = -1;
+            for (int b = 0; b < 200; ++b)
+            {
+                buf.clear(); MidiBuffer m;
+                if (b == 4) { m.addEvent (MidiMessage::noteOn (1, 60, (uint8) 100), 0); }
+                p.processBlock (buf, m);
+                const double t = (double) (b - 4) * 512.0 / 48000.0;
+                if (b >= 4 && std::abs (p.lfo3Value.load()) > 0.05f && tFirstMove < 0) tFirstMove = t;
+                if (b >= 4 && std::abs (p.lfo3Value.load()) <= 0.05f) tNeutral = t;
+            }
+            return std::make_pair (tFirstMove, tNeutral);
+        };
+        const auto fr = runLfo3 (0.0f);
+        const auto dl = runLfo3 (1000.0f);
+        check ("LFO 3 delay 0: LFO runs immediately", fr.first >= 0 && fr.first < 0.2, String::formatted ("first movement at %.2f s", fr.first));
+        check ("LFO 3 delay 1000 ms: neutral for about a second", dl.first > 0.95 && dl.first < 1.35, String::formatted ("first movement at %.2f s", dl.first));
+    }
+
+    // ------------------------------------------------------------------ randomiser + locks
+    {
+        p.setCurrentProgram (0);
+        setParam (p, "mix", 0.77f); setParam (p, "width", 1.3f); setParam (p, "outDb", -2.0f); setParam (p, "bypass", 0);
+        setParam (p, "semis", 5.0f); setParam (p, "pitchMix", 0.9f); setParam (p, "formantShift", -7.0f); setParam (p, "charAmount", 0.3f);
+        p.shuffleOrderOnRandom.store (true);
+        p.setLocked (sf::ModPitch, true); p.setLocked (sf::ModFormant, true);
+        const auto before = p.getChainOrder();
+        auto posOf = [] (const ShiftForgeProcessor::ChainOrder& o, int m) { return (int) (std::find (o.begin(), o.end(), m) - o.begin()); };
+
+        bool lockedOk = true, outOk = true, changed = false, orderMoved = false, lockedPosOk = true, validRange = true;
+        for (int it = 0; it < 40; ++it)
+        {
+            p.randomise();
+            auto v = [&] (const char* id) { return p.apvts.getRawParameterValue (id)->load(); };
+            lockedOk &= v ("semis") == 5.0f && v ("pitchOn") > 0.5f && std::abs (v ("pitchMix") - 0.9f) < 1e-3f && v ("formantShift") == -7.0f && std::abs (v ("charAmount") - 0.3f) < 1e-3f && v ("formantOn") < 0.5f;
+            outOk &= std::abs (v ("mix") - 0.77f) < 1e-3f && std::abs (v ("width") - 1.3f) < 1e-3f && std::abs (v ("outDb") + 2.0f) < 1e-3f && v ("bypass") < 0.5f;
+            changed |= v ("freqHz") != 0.0f || v ("lowCutHz") != 20.0f || v ("feedback") != 0.0f;
+            const auto o = p.getChainOrder();
+            orderMoved |= o != before;
+            lockedPosOk &= posOf (o, sf::ModPitch) == posOf (before, sf::ModPitch) && posOf (o, sf::ModFormant) == posOf (before, sf::ModFormant);
+            validRange &= v ("lowCutHz") < v ("highCutHz") && v ("feedback") <= 0.65f + 1e-3f;
+        }
+        check ("randomiser leaves locked modules untouched", lockedOk);
+        check ("randomiser never touches the output section / bypass", outOk);
+        check ("randomiser changes the unlocked modules", changed);
+        check ("randomiser: shuffle order moves only unlocked modules", orderMoved && lockedPosOk);
+        check ("randomiser values stay in sensible ranges", validRange);
+
+        MemoryBlock mb; p.getStateInformation (mb);
+        p.setLocked (sf::ModPitch, false); p.setLocked (sf::ModFormant, false);
+        p.setStateInformation (mb.getData(), (int) mb.getSize());
+        check ("lock state is saved with the plugin state", p.isLocked (sf::ModPitch) && p.isLocked (sf::ModFormant) && ! p.isLocked (sf::ModDelay) && p.shuffleOrderOnRandom.load());
+
+        for (int m = 0; m < sf::kNumChain; ++m) p.setLocked (m, true);
+        float snap[kNumParams]; for (int i = 0; i < kNumParams; ++i) snap[i] = p.apvts.getRawParameterValue (kParamInfo[i].id)->load();
+        p.randomise();
+        bool same = true; for (int i = 0; i < kNumParams; ++i) same &= snap[i] == p.apvts.getRawParameterValue (kParamInfo[i].id)->load();
+        check ("everything locked: randomise changes nothing", same);
+        for (int m = 0; m < sf::kNumChain; ++m) p.setLocked (m, false);
+        p.shuffleOrderOnRandom.store (false);
+        p.setChainOrder ({ sf::ModPitch, sf::ModFormant, sf::ModFreq, sf::ModDelay, sf::ModFilter });
+    }
+
+    // ------------------------------------------------------------------ drag & drop routing: assignModulation / routes shown as rings
+    {
+        p.setCurrentProgram (0);
+        check ("drop LFO 1 on Pitch -> slot 1", p.assignModulation (0, pSemis) == 0);
+        check ("dropping the same source again keeps the slot", p.assignModulation (0, pSemis) == 0);
+        check ("second target -> slot 2", p.assignModulation (0, pFreqHz) == 1);
+        check ("third target -> slot 3", p.assignModulation (0, pWidth) == 2);
+        check ("fourth target: no free slot", p.assignModulation (0, pOut) == -1);
+        check ("a non-target control is refused", p.assignModulation (1, pLfo3Shape) == -1 && ! p.isModTarget (pBypass));
+
+        auto routes = p.getRoutes (pSemis);
+        check ("ring: bipolar slot spans both sides", routes.size() == 1 && routes[0].src == 0 && std::abs (routes[0].lo + 0.35f) < 1e-3f && std::abs (routes[0].hi - 0.35f) < 1e-3f);
+        setParam (p, "lfo1P1", 1);
+        routes = p.getRoutes (pSemis);
+        check ("ring: uni (+) spans upwards only", routes.size() == 1 && routes[0].lo == 0.0f && routes[0].hi > 0.3f);
+        setParam (p, "lfo1P1", 2);
+        routes = p.getRoutes (pSemis);
+        check ("ring: uni (-) spans downwards only", routes.size() == 1 && routes[0].hi == 0.0f && routes[0].lo < -0.3f);
+
+        setParam (p, "lfo1ToPitch", 6.0f);
+        routes = p.getRoutes (pSemis);
+        bool haveDirect = false; for (auto& r : routes) if (! r.viaSlot) haveDirect = std::abs (r.hi - 0.125f) < 1e-3f && std::abs (r.lo + 0.125f) < 1e-3f;
+        check ("ring: the LFO's own '> Pitch' amount shows on the Pitch knob (+-6 st of 48)", haveDirect);
+
+        setParam (p, "lfo1On", 0);
+        check ("ring disappears when the source is switched off", p.getRoutes (pSemis).empty());
+        setParam (p, "lfo1On", 1);
+        p.removeModulation (0, pSemis); setParam (p, "lfo1ToPitch", 0.0f);
+        check ("removing the modulation clears the ring", p.getRoutes (pSemis).empty() && p.getRoutes (pFreqHz).size() == 1);
+        check ("a freed slot can be used again", p.assignModulation (0, pOut) == 0);
+        p.setCurrentProgram (0);
+    }
+
+    // ------------------------------------------------------------------ the editor: module boxes move with the order; drop; bypass greying
+    {
+        p.setCurrentProgram (0);
+        std::unique_ptr<AudioProcessorEditor> ed (p.createEditor());
+        auto& ui = static_cast<ShiftForgeEditor*> (ed.get())->getPanel();
+        MessageManager::getInstance()->runDispatchLoopUntil (100);
+
+        check ("modules start in the default order", ui.getModulePanel (sf::ModPitch)->getX() == MainPanel::kMargin
+                                                   && ui.getModulePanel (sf::ModFilter)->getX() == MainPanel::kMargin + 4 * (MainPanel::kModW + MainPanel::kModGap));
+        ui.moveModule (sf::ModFormant, 0);
+        check ("moveModule: Formant to the front", p.getChainOrder()[0] == sf::ModFormant && p.getChainOrder()[1] == sf::ModPitch);
+        check ("boxes follow the order", ui.getModulePanel (sf::ModFormant)->getX() == MainPanel::kMargin
+                                       && ui.getModulePanel (sf::ModPitch)->getX() == MainPanel::kMargin + MainPanel::kModW + MainPanel::kModGap);
+        ui.moveModule (sf::ModFormant, 4);
+        check ("moveModule: to the end", p.getChainOrder()[4] == sf::ModFormant && p.getChainOrder()[0] == sf::ModPitch);
+
+        p.setChainOrder ({ sf::ModDelay, sf::ModFilter, sf::ModFreq, sf::ModFormant, sf::ModPitch });      // e.g. a preset or the randomiser changes it
+        MessageManager::getInstance()->runDispatchLoopUntil (400);
+        check ("UI follows an order change made elsewhere", ui.getModulePanel (sf::ModDelay)->getX() == MainPanel::kMargin
+                                                          && ui.getModulePanel (sf::ModPitch)->getX() == MainPanel::kMargin + 4 * (MainPanel::kModW + MainPanel::kModGap));
+        p.setChainOrder ({ sf::ModPitch, sf::ModFormant, sf::ModFreq, sf::ModDelay, sf::ModFilter });
+
+        MessageManager::getInstance()->runDispatchLoopUntil (300);        // let the boxes settle after the order changes above
+        // a real press / drag / release sequence on the module's name strip (Pitch, box 1 -> dragged over box 4)
+        {
+            DragHandle* handle = nullptr;
+            auto* pitchBox = ui.getModulePanel (sf::ModPitch);
+            for (int i = 0; i < pitchBox->getNumChildComponents(); ++i) if (auto* h = dynamic_cast<DragHandle*> (pitchBox->getChildComponent (i))) handle = h;
+            check ("module boxes have a draggable name strip", handle != nullptr);
+            if (handle != nullptr)
+            {
+                auto mouse = Desktop::getInstance().getMainMouseSource();
+                auto ev = [&] (Point<float> inPanel, Point<float> downInPanel)
+                {
+                    const auto pos = handle->getLocalPoint (&ui, inPanel), down = handle->getLocalPoint (&ui, downInPanel);
+                    return MouseEvent (mouse, pos, ModifierKeys::leftButtonModifier, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, handle, handle, Time::getCurrentTime(), down, Time::getCurrentTime(), 1, true);
+                };
+                const float y = (float) MainPanel::kRowY + 14.0f, startX = (float) MainPanel::kMargin + 70.0f;
+                const float slot3X = startX + 3.0f * (float) (MainPanel::kModW + MainPanel::kModGap);
+                handle->mouseDown (ev ({ startX, y }, { startX, y }));
+                handle->mouseDrag (ev ({ startX + 100.0f, y }, { startX, y }));
+                check ("while dragging, the next box slides left to make room", p.getChainOrder()[0] == sf::ModPitch);          // not committed yet
+                handle->mouseDrag (ev ({ slot3X, y }, { startX, y }));
+                handle->mouseUp   (ev ({ slot3X, y }, { startX, y }));
+                const auto o = p.getChainOrder();
+                if (SystemStats::getEnvironmentVariable ("SF_DEBUG", {}).isNotEmpty())
+                    std::printf ("order after drag: %d %d %d %d %d, pitch box x=%d\n", o[0], o[1], o[2], o[3], o[4], pitchBox->getX());
+                check ("dragging a module by its name changes the chain order", o[3] == sf::ModPitch && o[0] == sf::ModFormant && o[1] == sf::ModFreq && o[2] == sf::ModDelay && o[4] == sf::ModFilter);
+                MessageManager::getInstance()->runDispatchLoopUntil (300);
+                check ("the dragged box settles in its new slot", pitchBox->getX() == MainPanel::kMargin + 3 * (MainPanel::kModW + MainPanel::kModGap));
+                p.setChainOrder ({ sf::ModPitch, sf::ModFormant, sf::ModFreq, sf::ModDelay, sf::ModFilter });
+                MessageManager::getInstance()->runDispatchLoopUntil (300);
+            }
+        }
+
+        check ("drop on a knob assigns the slot", ui.dropSource (2, "cents") && p.getRoutes (pCents).size() == 1 && p.getRoutes (pCents)[0].src == 2);
+        check ("drop on a non-target is refused", ! ui.dropSource (0, "bypass"));
+
+        check ("modules are not grey while running", ! ui.getModulePanel (sf::ModPitch)->isGrey());
+        setParam (p, "bypass", 1);
+        MessageManager::getInstance()->runDispatchLoopUntil (200);
+        check ("bypass greys every module", ui.getModulePanel (sf::ModPitch)->isGrey() && ui.getModulePanel (sf::ModFilter)->isGrey());
+        setParam (p, "bypass", 0);
+        MessageManager::getInstance()->runDispatchLoopUntil (200);
+        check ("leaving bypass restores the modules", ! ui.getModulePanel (sf::ModPitch)->isGrey());
+        ed.reset();
+        p.setCurrentProgram (0);
+    }
+
     // Optional: render the editor to a PNG (SF_SNAPSHOT=/path/out.png) to eyeball the layout headlessly.
     if (const auto path = SystemStats::getEnvironmentVariable ("SF_SNAPSHOT", {}); path.isNotEmpty())
     {
-        for (int i = 0; i < p.getNumPrograms(); ++i) if (p.getProgramName (i) == "Breathing Creature") p.setCurrentProgram (i);
-        setSlot (p, "env", 1, pFormantShift, 0.4f, 1);
+        for (int i = 0; i < p.getNumPrograms(); ++i) if (p.getProgramName (i) == "Chain: Formant > Delay > Freq > Pitch") p.setCurrentProgram (i);
+        p.assignModulation (0, pSemis); setParam (p, "lfo1Shape", 1); setParam (p, "lfo1Rate", 1.0f);
+        p.assignModulation (3, pCharAmount); setParam (p, "envD1", 0.4f); setParam (p, "envP1", 1);
+        p.assignModulation (2, pFreqHz); setParam (p, "lfo3Delay", 600);
+        p.setLocked (sf::ModDelay, true);
         render (p, 220.0, 2.0);
-        std::unique_ptr<AudioProcessorEditor> ed (p.createEditor());
-        MessageManager::getInstance()->runDispatchLoopUntil (300);
-        auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
-        File out (path); out.deleteFile();
-        FileOutputStream fo (out); PNGImageFormat png; png.writeImageToStream (img, fo);
-        std::printf ("snapshot %dx%d -> %s\n", img.getWidth(), img.getHeight(), path.toRawUTF8());
+        auto snap = [&] (const File& out)
+        {
+            std::unique_ptr<AudioProcessorEditor> ed (p.createEditor());
+            MessageManager::getInstance()->runDispatchLoopUntil (400);
+            auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
+            out.deleteFile();
+            FileOutputStream fo (out); PNGImageFormat png; png.writeImageToStream (img, fo);
+            std::printf ("snapshot %dx%d -> %s\n", img.getWidth(), img.getHeight(), out.getFullPathName().toRawUTF8());
+        };
+        File out (path);
+        snap (out);
+        setParam (p, "bypass", 1);
+        snap (out.getSiblingFile (out.getFileNameWithoutExtension() + "_bypass.png"));
     }
 
     std::printf (failures == 0 ? "ALL PASS\n" : "SOME FAILED (%d)\n", failures);
